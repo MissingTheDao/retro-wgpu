@@ -153,6 +153,42 @@ pub enum FogMode {
     Exp { density: f32 },
     /// f = exp(-(density * d)^2).
     Exp2 { density: f32 },
+    /// As Linear, but the fog colour is the texture of stage 3 at the fragment's pixel position (the scene target's pixel
+    /// space; the stage's colour op stays Disable so the texture is only bound, not combined). For fog toward a copy of
+    /// the backdrop (Renderer::copy_to_texture after drawing it).
+    LinearScreen { start: f32, end: f32 },
+    /// LinearScreen plus the frame's height haze (View::haze) mixed in before the fog.
+    LinearScreenHaze { start: f32, end: f32 },
+    /// Linear toward `Fog::color` plus the haze as a fade (colour x (1 - haze)): for additive / subtractive blends.
+    LinearHaze { start: f32, end: f32 },
+    /// A background pass: stage 3's texture at the fragment's pixel, mixed toward the haze colour where the pixel's ray
+    /// points below the horizon (View::haze); no fog, no stage combine.
+    HazeBackground,
+}
+
+/// A frame's height haze (for orthographic pipelines whose vertices are given as screen x, y and view depth z of a
+/// camera with focal length `focal`: view = (x / xscale * d / focal, y * d / focal, z), d = -z (z < 0) or z + 1).
+/// World position = inv_cam * view + eye, height = -world.y. Haze on geometry = clamp((top - height) / thick) *
+/// clamp((depth - near) / (far - near)) * strength, toward `color`; the background below the horizon =
+/// smoothstep(sin_a0, sin_a1, sine of the ray's angle below the horizon) * bg_strength.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Haze {
+    /// rows of the inverse camera rotation
+    pub inv_cam: [[f32; 3]; 3],
+    pub eye: [f32; 3],
+    pub xscale: f32,
+    pub focal: f32,
+    pub top: f32,
+    pub thick: f32,
+    pub near: f32,
+    pub far: f32,
+    pub strength: f32,
+    pub bg_strength: f32,
+    pub sin_a0: f32,
+    pub sin_a1: f32,
+    pub color: [f32; 3],
+    /// the world viewport in target pixels (x, y, w, h; y from the top), for the background pass
+    pub viewport: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -344,6 +380,14 @@ pub struct RenderState {
     /// Flat shading: each triangle takes its first vertex's colour (D3D SHADE_FLAT). A shader
     /// switch, not part of the pipeline.
     pub flat_shading: bool,
+    /// Ordered-dither hiding (fade-in): of each 4x4 pixel block, the `dither_hide` x 16 pixels with the highest Bayer
+    /// ranks are discarded (0 = all drawn, 1 = none). A shader switch, not part of the pipeline.
+    pub dither_hide: f32,
+    /// PS1 semi-transparency output (with the matching blend set by the caller): 0 none; 1 / 3 (additive, quarter): colour x
+    /// vertex alpha; 2 (subtractive): texels whose shape is in their alpha (max rgb < alpha / 4) output alpha = texel alpha x
+    /// vertex alpha and no colour (for ONE / ONE_MINUS_SRC_ALPHA reverse-subtract: they darken), other texels their colour
+    /// x vertex alpha and alpha 0. A shader switch, not part of the pipeline.
+    pub ps1_mode: u8,
 }
 
 impl Default for RenderState {
@@ -363,6 +407,8 @@ impl Default for RenderState {
             fog: Fog::OFF,
             stages: [Stage::OFF; STAGES],
             flat_shading: false,
+            dither_hide: 0.0,
+            ps1_mode: 0,
         }
     }
 }
@@ -454,16 +500,18 @@ pub struct View {
     pub screen: [f32; 2],
     /// Added to pre-transformed x/y before the mapping: -0.5 for D3D9-style pixel centres.
     pub pixel_offset: f32,
+    /// The frame's height haze for the haze fog modes; None = no haze.
+    pub haze: Option<Haze>,
 }
 
 impl View {
     pub fn new(view: Mat4, proj: Mat4) -> View {
-        View { view, proj, screen: [640.0, 480.0], pixel_offset: 0.0 }
+        View { view, proj, screen: [640.0, 480.0], pixel_offset: 0.0, haze: None }
     }
 
     /// For screen-space drawing only.
     pub fn screen(width: f32, height: f32) -> View {
-        View { view: IDENTITY, proj: IDENTITY, screen: [width, height], pixel_offset: 0.0 }
+        View { view: IDENTITY, proj: IDENTITY, screen: [width, height], pixel_offset: 0.0, haze: None }
     }
 }
 

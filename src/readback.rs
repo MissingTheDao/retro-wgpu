@@ -67,3 +67,22 @@ pub fn read_texture(gpu: &Gpu, texture: &wgpu::Texture) -> Result<Image, String>
     gpu.queue.submit([enc.finish()]);
     readback_finish(gpu, r)
 }
+
+/// Reads a rectangle (x, y, w, h; clipped to the texture) of mip level 0 back right away (own encoder and submit).
+pub fn read_texture_rect(gpu: &Gpu, texture: &wgpu::Texture, rect: [u32; 4]) -> Result<Image, String> {
+    let (tw, th) = (texture.width(), texture.height());
+    let (x, y) = (rect[0].min(tw), rect[1].min(th));
+    let (w, h) = (rect[2].min(tw - x), rect[3].min(th - y));
+    if w == 0 || h == 0 { return Ok(Image { width: 0, height: 0, rgba: Vec::new() }); }
+    let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback rect"), size: (row * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    gpu.queue.submit([enc.finish()]);
+    let bgra = matches!(texture.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+    readback_finish(gpu, Readback { buffer, width: w, height: h, row, bgra })
+}

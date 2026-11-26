@@ -14,12 +14,18 @@ pub(crate) const DRAW_BLOCK: usize = 848;
 /// Bytes of it that draws with at most 4 lights use (lights 5-8 sit after them), so those keep a compact stride.
 pub(crate) const DRAW_BLOCK_4: usize = 720;
 /// Byte size of the per-view uniform block.
-pub(crate) const VIEW_BLOCK: usize = 144;
+pub(crate) const VIEW_BLOCK: usize = 288;
 pub const MAX_BONES: usize = 64;
 pub(crate) const BONES_BLOCK: usize = MAX_BONES * 64;
 
 const CORE: &str = r#"
-struct ViewU { view: mat4x4<f32>, proj: mat4x4<f32>, screen: vec4<f32> };
+struct ViewU {
+    view: mat4x4<f32>, proj: mat4x4<f32>, screen: vec4<f32>,
+    // height haze (state::Haze): inverse camera rows, eye + x scale, (top, thick, near, far), (strength, background
+    // strength, 0, 0), (sin a0, sin a1, focal, 0), colour + on, viewport
+    hz_ci0: vec4<f32>, hz_ci1: vec4<f32>, hz_ci2: vec4<f32>, hz_eye: vec4<f32>, hz_a: vec4<f32>, hz_b: vec4<f32>,
+    hz_c: vec4<f32>, hz_col: vec4<f32>, hz_vp: vec4<f32>,
+};
 struct DrawU {
     world: mat4x4<f32>,
     tex_matrix: array<mat4x4<f32>, 4>,
@@ -56,10 +62,11 @@ struct DrawU {
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec4<f32>,
-    @location(1) uv01: vec4<f32>,
-    @location(2) uv23: vec4<f32>,
+    @location(1) @interpolate(perspective, centroid) uv01: vec4<f32>,   // centroid: MSAA edge pixels sample inside the triangle (no texels from the opposite edge with wrap)
+    @location(2) @interpolate(perspective, centroid) uv23: vec4<f32>,
     @location(3) fog: f32,
     @location(4) @interpolate(flat) fcolor: vec4<f32>,
+    @location(5) hw: vec2<f32>,   // haze: world height, view depth
 };
 
 fn light(n: vec3<f32>, vcol: vec4<f32>) -> vec4<f32> {
@@ -88,7 +95,7 @@ fn light(n: vec3<f32>, vcol: vec4<f32>) -> vec4<f32> {
 
 fn fog_factor(z: f32) -> f32 {
     let mode = u32(d.fog.w);
-    if (mode == 1u) {
+    if (mode == 1u || mode == 4u || mode == 5u || mode == 6u) {
         return clamp((d.fog.y - z) / (d.fog.y - d.fog.x), 0.0, 1.0);
     }
     if (mode == 2u) {
@@ -140,6 +147,14 @@ fn finish(p: vec4<f32>, n: vec3<f32>, vcol: vec4<f32>, uv: array<vec2<f32>, 4>) 
     o.uv01 = vec4<f32>(gen_coords(0u, vp.xyz, vn, uv), gen_coords(1u, vp.xyz, vn, uv));
     o.uv23 = vec4<f32>(gen_coords(2u, vp.xyz, vn, uv), gen_coords(3u, vp.xyz, vn, uv));
     o.fog = fog_factor(abs(vp.z));
+    o.hw = vec2<f32>(0.0, abs(vp.z));
+    if (v.hz_col.w > 0.0) {
+        // the vertex's world height from its screen x, y and view depth (state::Haze)
+        let z = vp.z;
+        let dv = select(-z, z + 1.0, z >= 0.0) / v.hz_c.z;
+        let q = vec3<f32>(vp.x / v.hz_eye.w * dv, vp.y * dv, z);
+        o.hw.x = -(dot(v.hz_ci1.xyz, q) + v.hz_eye.y);
+    }
     return o;
 }
 
@@ -155,6 +170,7 @@ fn finish_t(p: vec4<f32>, vcol: vec4<f32>, uv: array<vec2<f32>, 4>) -> VOut {
     o.uv01 = vec4<f32>(gen_coords(0u, z, z, uv), gen_coords(1u, z, z, uv));
     o.uv23 = vec4<f32>(gen_coords(2u, z, z, uv), gen_coords(3u, z, z, uv));
     o.fog = fog_factor(w);
+    o.hw = vec2<f32>(0.0, w);
     return o;
 }
 
@@ -203,7 +219,9 @@ fn stage(s: u32, cur: vec4<f32>, diff: vec4<f32>, tex: vec4<f32>) -> vec4<f32> {
     let k = d.stage_const[s];
     let c = combine(o.x, arg(o.y & 255u, cur, diff, tex, k), arg(o.y >> 8u, cur, diff, tex, k), cur, diff, tex, k);
     let a = combine(o.z, arg(o.w & 255u, cur, diff, tex, k), arg(o.w >> 8u, cur, diff, tex, k), cur, diff, tex, k);
-    return vec4<f32>(c.rgb, a.a);
+    // fixed-function stages saturate their result to 0..1 (D3D / GL texture environments): a vertex colour scaled above
+    // 1 must not carry past the stage into a blend factor (e.g. a constant 0.25)
+    return clamp(vec4<f32>(c.rgb, a.a), vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
 fn alpha_pass(a: f32) -> bool {
@@ -224,6 +242,12 @@ fn alpha_pass(a: f32) -> bool {
 
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
+    // RenderState::dither_hide: a 4x4 Bayer rank k (0..15) is drawn when k < 16 - hidden
+    if (d.alpha_ref.y > 0.0) {
+        var bm = array<u32, 16>(0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+        let q = vec2<u32>(i.pos.xy) & vec2<u32>(3u);
+        if (f32(bm[q.x + 4u * q.y]) >= 16.0 - d.alpha_ref.y) { discard; }
+    }
     let x0 = textureSample(t0, s0, i.uv01.xy);
     let x1 = textureSample(t1, s1, i.uv01.zw);
     let x2 = textureSample(t2, s2, i.uv23.xy);
@@ -238,7 +262,51 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     if (!alpha_pass(cur.a)) {
         discard;
     }
-    return vec4<f32>(mix(d.fog_color.rgb, cur.rgb, i.fog), cur.a);
+    // FogMode::LinearScreen: the fog colour is stage 3's texture at this fragment's pixel (e.g. a copy of the backdrop
+    // drawn so far), so distant geometry fades into whatever lies behind it on screen
+    var fc = d.fog_color.rgb;
+    let fm = u32(d.fog.w);
+    let dim = vec2<i32>(textureDimensions(t3));
+    let px = clamp(vec2<i32>(i.pos.xy), vec2<i32>(0), dim - vec2<i32>(1));
+    if (fm == 7u) {
+        // FogMode::HazeBackground: the pixel's ray (inverse projection -> screen x, y at focal length -> world)
+        var bg = textureLoad(t3, px, 0).rgb;
+        if (v.hz_col.w > 0.0) {
+            let n = (i.pos.xy - v.hz_vp.xy) / v.hz_vp.zw * 2.0 - 1.0;
+            let ndc = vec2<f32>(n.x, -n.y);
+            let ex = (ndc.x - v.proj[3][0]) / v.proj[0][0];
+            let ey = (ndc.y - v.proj[3][1]) / v.proj[1][1];
+            let r = vec3<f32>(ex / v.hz_eye.w / v.hz_c.z, ey / v.hz_c.z, -1.0);
+            let dir = normalize(vec3<f32>(dot(v.hz_ci0.xyz, r), dot(v.hz_ci1.xyz, r), dot(v.hz_ci2.xyz, r)));
+            bg = mix(bg, v.hz_col.rgb, smoothstep(v.hz_c.x, v.hz_c.y, dir.y) * v.hz_b.y);
+        }
+        return vec4<f32>(bg, 1.0);
+    }
+    var rgb = cur.rgb;
+    var oa = cur.a;
+    // linear fog per fragment from the interpolated view depth (not a per-vertex factor interpolated across a large
+    // polygon); exp / exp2 keep the vertex factor
+    var vis = i.fog;
+    if (fm == 1u || fm == 4u || fm == 5u || fm == 6u) { vis = clamp((d.fog.y - i.hw.y) / (d.fog.y - d.fog.x), 0.0, 1.0); }
+    // RenderState::ps1_mode (colour x vertex alpha; mode 2 darkens by the shape alpha of dark texels)
+    let pm = u32(d.alpha_ref.z);
+    if (pm == 1u || pm == 3u) { rgb = rgb * i.color.a; }
+    if (pm == 2u) {
+        let dark = max(max(x0.r, x0.g), x0.b) < 0.25 * x0.a;
+        if (dark) { rgb = vec3<f32>(0.0); oa = x0.a * i.color.a; } else { rgb = rgb * i.color.a; oa = 0.0; }
+    }
+    if ((fm == 5u || fm == 6u) && v.hz_col.w > 0.0) {
+        let fh = clamp((v.hz_a.x - i.hw.x) / v.hz_a.y, 0.0, 1.0);
+        let fd = clamp((i.hw.y - v.hz_a.z) / (v.hz_a.w - v.hz_a.z), 0.0, 1.0);
+        let hf = fh * fd * v.hz_b.x;
+        if (hf > 0.0) { rgb = select(mix(rgb, v.hz_col.rgb, hf), rgb * (1.0 - hf), fm == 6u); if (pm == 2u) { oa = oa * (1.0 - hf); } }
+    }
+    if (fm == 4u || fm == 5u) {
+        fc = textureLoad(t3, px, 0).rgb;
+    }
+    // a subtractive draw fades whole with the fog, its darkening alpha too
+    if (pm == 2u) { oa = oa * vis; }
+    return clamp(vec4<f32>(mix(fc, rgb, vis), oa), vec4<f32>(0.0), vec4<f32>(1.0));
 }
 "#;
 
@@ -401,9 +469,13 @@ pub(crate) fn draw_block(state: &RenderState, p: &DrawParams) -> (DrawBlock, usi
         FogMode::Linear { start, end } => [start, if end == start { start + 1e-6 } else { end }, 0.0, 1.0],
         FogMode::Exp { density } => [0.0, 1.0, density, 2.0],
         FogMode::Exp2 { density } => [0.0, 1.0, density, 3.0],
+        FogMode::LinearScreen { start, end } => [start, if end == start { start + 1e-6 } else { end }, 0.0, 4.0],
+        FogMode::LinearScreenHaze { start, end } => [start, if end == start { start + 1e-6 } else { end }, 0.0, 5.0],
+        FogMode::LinearHaze { start, end } => [start, if end == start { start + 1e-6 } else { end }, 0.0, 6.0],
+        FogMode::HazeBackground => [0.0, 1.0, 0.0, 7.0],
     };
     put(528, &fog);
-    put(624, &[(state.alpha_test.reference.clamp(0.0, 1.0) * 255.0).round(), 0.0, 0.0, 0.0]);
+    put(624, &[(state.alpha_test.reference.clamp(0.0, 1.0) * 255.0).round(), (state.dither_hide.clamp(0.0, 1.0) * 16.0).round(), state.ps1_mode as f32, 0.0]);
     let active = state.stages.iter().position(|s| s.color_op == Op::Disable).unwrap_or(STAGES) as u32;
     let flags = (l.enabled as u32) | (l.normalize as u32) << 1 | (m.diffuse_from_vertex as u32) << 2 | (m.ambient_from_vertex as u32) << 3 | (m.emissive_from_vertex as u32) << 4 | (state.flat_shading as u32) << 5;
     b[608 / 4] = flags;
@@ -432,6 +504,17 @@ pub(crate) fn view_block(v: &View) -> [u32; VIEW_BLOCK / 4] {
     let mut b = [0u32; VIEW_BLOCK / 4];
     for (i, x) in v.view.iter().chain(v.proj.iter()).chain([v.screen[0], v.screen[1], v.pixel_offset, 0.0].iter()).enumerate() {
         b[i] = x.to_bits();
+    }
+    if let Some(h) = &v.haze {
+        let c = &h.inv_cam;
+        let hz = [c[0][0], c[0][1], c[0][2], 0.0, c[1][0], c[1][1], c[1][2], 0.0, c[2][0], c[2][1], c[2][2], 0.0,
+            h.eye[0], h.eye[1], h.eye[2], if h.xscale != 0.0 { h.xscale } else { 1.0 },
+            h.top, if h.thick > 0.0 { h.thick } else { 1.0 }, h.near, if h.far > h.near { h.far } else { h.near + 1.0 },
+            h.strength, h.bg_strength, 0.0, 0.0,
+            h.sin_a0, if h.sin_a1 > h.sin_a0 { h.sin_a1 } else { h.sin_a0 + 1e-3 }, if h.focal > 0.0 { h.focal } else { 400.0 }, 0.0,
+            h.color[0], h.color[1], h.color[2], 1.0,
+            h.viewport[0], h.viewport[1], h.viewport[2].max(1.0), h.viewport[3].max(1.0)];
+        for (k, x) in hz.iter().enumerate() { b[36 + k] = x.to_bits(); }
     }
     b
 }
