@@ -135,6 +135,16 @@ impl Presenter {
         }
     }
 
+    /// Frames the presentation engine may queue ahead (wgpu `desired_maximum_frame_latency`; the default stays the
+    /// surface's own, 2). 1 keeps the shown frame closest to when it was drawn, for programs that pace themselves.
+    pub fn set_frame_latency(&mut self, frames: u32) {
+        let n = frames.max(1);
+        if self.config.desired_maximum_frame_latency != n {
+            self.config.desired_maximum_frame_latency = n;
+            self.surface.configure(&self.gpu.device, &self.config);
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         self.config.width = width.max(1);
         self.config.height = height.max(1);
